@@ -5,17 +5,17 @@ FROM node:24-alpine
 
 # Von der Pipeline gesetzt: Release-Tag als Version, Build-Infos
 ARG APP_VERSION=dev
-ARG BUILD_NR=
 ARG BUILD_DATE=
 
 LABEL org.opencontainers.image.title="lvb-monitor" \
       org.opencontainers.image.description="Live-Abfahrten an LVB-Haltestellen in Leipzig" \
-      org.opencontainers.image.version="${APP_VERSION}"
+      org.opencontainers.image.version="${APP_VERSION}" \
+      org.opencontainers.image.source="https://github.com/taenzer/lvb-monitor" \
+      com.centurylinklabs.watchtower.enable="true"
 
 ENV NODE_ENV=production \
     PORT=3000 \
     APP_VERSION=${APP_VERSION} \
-    BUILD_NR=${BUILD_NR} \
     BUILD_DATE=${BUILD_DATE}
 
 WORKDIR /app

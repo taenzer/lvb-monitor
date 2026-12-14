@@ -1,0 +1,211 @@
+# Deploy: baut das Image einer Version, prüft, ob der Container startet, und
+# lädt es mit den Tags <version> und latest in die Registry. Watchtower auf dem
+# Server holt sich latest danach selbst, einen Deploy-Webhook gibt es nicht.
+#
+# Ausgelöst durch
+# - ein veröffentlichtes GitHub-Release. Der Tag ist die Version (1.2.3, ohne v).
+#   Ein Pre-Release (z. B. 1.3.0-rc.1) bekommt nur seinen Versions-Tag, nicht latest.
+# - "Run workflow" von Hand mit einem vorhandenen Tag, z. B. um eine Version neu zu bauen.
+# - bot-release.yml: Ein Release, das mit dem GITHUB_TOKEN angelegt
+#   wird, startet keinen Workflow, deshalb rufen sie diesen hier direkt auf.
+#
+# Rollback: Die Versions-Tags bleiben in der Registry. Den Container auf dem
+# Server auf registry.der-taenzer.net/tnz/lvb-monitor:<alte Version> setzen, oder die alte Version hier per
+# "Run workflow" neu bauen, dann ist sie wieder latest.
+name: Deploy
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Vorhandener Versions-Tag, z. B. 1.2.3
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      version:
+        description: Versions-Tag, z. B. 1.2.3
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: registry.der-taenzer.net/tnz/lvb-monitor
+
+jobs:
+  version:
+    name: Version prüfen
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      latest: ${{ steps.check.outputs.latest }}
+      build-date: ${{ steps.check.outputs.build-date }}
+    steps:
+      - name: Auslöser und Version prüfen
+        id: check
+        env:
+          EVENT: ${{ github.event_name }}
+          VERSION: ${{ inputs.version || github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease == true }}
+          RELEASE_AUTHOR: ${{ github.event.release.author.login }}
+          ACTOR: ${{ github.actor }}
+          OWNER: ${{ github.repository_owner }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          # Nur Releases und Handstarts des Owners deployen. Zeitgesteuert rufen
+          # ihn nur Workflows vom Default-Branch auf.
+          case "$EVENT" in
+            release) [ "$RELEASE_AUTHOR" = "$OWNER" ] || fail "Release von $RELEASE_AUTHOR: nur $OWNER darf deployen." ;;
+            workflow_dispatch) [ "$ACTOR" = "$OWNER" ] || fail "Gestartet von $ACTOR: nur $OWNER darf deployen." ;;
+            schedule) ;;
+            *) fail "Unerwarteter Auslöser: $EVENT" ;;
+          esac
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] \
+            || fail "'$VERSION' ist keine Version wie 1.2.3 (oder 1.2.3-rc.1 für ein Pre-Release)."
+          gh api "repos/$GH_REPO/git/ref/tags/$VERSION" --silent || fail "Den Tag $VERSION gibt es nicht."
+          latest=true
+          if [ "$PRERELEASE" = true ] || [[ "$VERSION" == *-* ]]; then
+            latest=false
+            echo "::notice::Pre-Release: Das Image bekommt nur den Tag $VERSION, nicht latest."
+          fi
+          {
+            echo "version=$VERSION"
+            echo "latest=$latest"
+            echo "build-date=$(date -u +%s)"
+          } >> "$GITHUB_OUTPUT"
+
+  smoke-test:
+    name: Smoke-Test
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.version.outputs.version }}
+          persist-credentials: false
+      - name: Node einrichten
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Smoke-Test
+        env:
+          APP_VERSION: ${{ needs.version.outputs.version }}
+        run: sh test/smoke.sh
+
+  image:
+    name: Image bauen, prüfen und pushen
+    needs: [version, smoke-test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: deploy-image
+      cancel-in-progress: false
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.version.outputs.version }}
+          persist-credentials: false
+
+      - name: Commit ermitteln
+        id: meta
+        run: echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Buildx einrichten
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Erst lokal bauen und prüfen; der Push unten nutzt dieselben Schichten aus dem Builder.
+      - name: Image bauen
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          load: true
+          tags: ${{ env.IMAGE }}:${{ env.VERSION }}
+          build-args: |
+            APP_VERSION=${{ env.VERSION }}
+            BUILD_DATE=${{ needs.version.outputs.build-date }}
+          labels: |
+            org.opencontainers.image.revision=${{ steps.meta.outputs.revision }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: false
+          sbom: false
+
+      - name: Container-Start prüfen
+        env:
+          TAG: ${{ env.VERSION }}
+        run: |
+          set -euo pipefail
+          # Wartet bis zu 90 s, bis die URL mit dem erwarteten Status antwortet.
+          wait_http() {
+            local url=$1 want=$2 code=
+            for _ in $(seq 45); do
+              code=$(curl -s -o "$RUNNER_TEMP/body" -w '%{http_code}' "$url" || true)
+              [ "$code" = "$want" ] && return 0
+              sleep 2
+            done
+            echo "::error::$url antwortet mit ${code:-nichts} statt $want."
+            docker logs app || true
+            return 1
+          }
+          check_env_version() {
+            local got
+            got=$(docker exec app printenv APP_VERSION)
+            [ "$got" = "$VERSION" ] || { echo "::error::APP_VERSION im Container ist '$got' statt $VERSION."; return 1; }
+          }
+          docker run -d --name app -p 8080:3000 "$IMAGE:$TAG"
+          wait_http http://127.0.0.1:8080/healthz 200
+          grep -q "\"version\":\"$VERSION\"" "$RUNNER_TEMP/body" || { echo "::error::/healthz meldet nicht Version $VERSION."; exit 1; }
+          check_env_version
+
+      - name: Bei der Registry anmelden
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: registry.der-taenzer.net
+          username: ${{ secrets.REGISTRY_USER }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Image pushen
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          tags: |
+            ${{ env.IMAGE }}:${{ env.VERSION }}
+            ${{ needs.version.outputs.latest == 'true' && format('{0}:latest', env.IMAGE) || '' }}
+          build-args: |
+            APP_VERSION=${{ env.VERSION }}
+            BUILD_DATE=${{ needs.version.outputs.build-date }}
+          labels: |
+            org.opencontainers.image.revision=${{ steps.meta.outputs.revision }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha
+          outputs: type=image,push=true,oci-mediatypes=true
+          provenance: false
+          sbom: false
+
+      - name: Zusammenfassung
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          LATEST: ${{ needs.version.outputs.latest }}
+        run: |
+          {
+            echo "### $IMAGE:$VERSION"
+            echo "Digest: \`$DIGEST\`"
+            if [ "$LATEST" = true ]; then echo "Auch als \`latest\` gepusht: Watchtower rollt es aus."; else echo "Pre-Release: nicht als \`latest\` gepusht."; fi
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -219,37 +219,38 @@ Beim Tabwechsel erscheinen sofort die zuletzt bekannten Abfahrten, dann wird akt
   Gleichzeitige Anfragen werden zusammengelegt. Viele Nutzer derselben Haltestelle erzeugen
   so höchstens 3 Anfragen pro Minute. Der Cache hat eine feste Obergrenze.
 
-## Deployment (Docker, Drone CI, Portainer)
+## Deployment (Docker, GitHub Actions, Watchtower)
 
 Ein **GitHub-Release** löst das Deployment aus:
 
 1. Beim Veröffentlichen des Releases legt GitHub den Tag an, ohne „v“ (z. B. `1.2.0`).
    Tag-Name, angezeigte Version und Image-Tag sind identisch.
-2. Drone startet die Pipeline aus `.drone.yml` mit dem Ereignis `tag`:
+2. Der Workflow `Deploy` (`.github/workflows/deploy.yml`) läuft:
    - **Smoke-Test**: `test/smoke.sh` startet den Server und prüft Seite, `/healthz` und Version.
-   - **Image**: baut `Dockerfile` mit `APP_VERSION=<Tag>` und lädt es als
+   - **Image**: baut `Dockerfile` mit `APP_VERSION=<Tag>`, startet den Container, prüft
+     `/healthz` samt Version und lädt das Image als
      `registry.der-taenzer.net/tnz/lvb-monitor:<Tag>` und `:latest` hoch.
-   - **Deploy**: ruft den Webhook des Portainer-Stacks auf (`?APP_VERSION=<Tag>`), Portainer
-     rollt neu aus.
-3. Die Fußzeile zeigt danach die neue Version.
+3. Watchtower auf dem Server zieht `:latest` und startet den Container neu (Label
+   `com.centurylinklabs.watchtower.enable` im Image). Die Fußzeile zeigt danach die neue Version.
 
-Wichtig: Den Tag **beim Erstellen des Releases neu anlegen**. Ein Release zu einem schon
-vorhandenen Tag löst nichts aus, weil Drone auf das Anlegen des Tags reagiert. Entwürfe lösen
-erst beim Veröffentlichen aus; Pre-Releases lösen ebenfalls aus.
+Ein Pre-Release bekommt nur seinen Versions-Tag, nicht `:latest`. Eine vorhandene Version lässt
+sich per `Deploy` → „Run workflow“ neu bauen.
+
+Renovate-Updates werden automatisch gemergt. Der Workflow `Bot-Release` legt danach jede Nacht ein
+Patch-Release an und deployt es, wenn seit dem letzten Release nur Renovate-Commits dazugekommen
+sind. Sonst öffnet er ein Issue, und das nächste Release legst du selbst an.
 
 **Einmalig einrichten:**
 
-- **GitHub/Drone**: Repository anlegen und in Drone aktivieren.
-- **Drone-Secrets** im Repository: `REGISTRY_USER`, `REGISTRY_PASS` (Registry) und
-  `PORTAINER_WEBHOOK` (Webhook-URL des Stacks, ohne Parameter).
-- **Portainer**: Stack aus `docker-compose.prod.yml` anlegen, Webhook für den Stack aktivieren
-  und die URL als `PORTAINER_WEBHOOK` hinterlegen. Den Reverse Proxy mit HTTPS dort einrichten
-  (ohne HTTPS funktionieren „Link kopieren“ und das Teilen-Menü nicht). Der Container lauscht
-  auf Port 3000. **Nur eine Instanz** betreiben: Tempolimit und Cache für die LVB-Anfragen liegen
-  im Arbeitsspeicher.
+- **GitHub-Secrets** im Repository: `REGISTRY_USER`, `REGISTRY_PASSWORD` (Registry).
+- **Server**: Stack aus `docker-compose.prod.yml` anlegen, Watchtower läuft dort schon. Den
+  Reverse Proxy mit HTTPS einrichten (ohne HTTPS funktionieren „Link kopieren“ und das
+  Teilen-Menü nicht). Der Container lauscht auf Port 3000. **Nur eine Instanz** betreiben:
+  Tempolimit und Cache für die LVB-Anfragen liegen im Arbeitsspeicher.
 
-**Rollback:** In Portainer die Stack-Variable `APP_VERSION` auf einen älteren Tag setzen und
-neu ausrollen. Jedes Release bleibt als eigenes Image in der Registry.
+**Rollback:** `APP_VERSION` im Stack auf einen älteren Tag setzen (`docker-compose.prod.yml` nutzt
+`${APP_VERSION:-latest}`) und neu ausrollen. Watchtower bleibt dann auf diesem Tag. Jedes Release
+bleibt als eigenes Image in der Registry. Die App hat keine Datenbank.
 
 **Lokal bauen:**
 

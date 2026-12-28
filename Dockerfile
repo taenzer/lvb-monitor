@@ -1,7 +1,7 @@
 # LVB-Abfahrtsmonitor – Produktions-Image
 # Keine Abhängigkeiten, kein Build-Schritt: Node plus server.js, package.json und public/.
 
-FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f
+FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33
 
 # Von der Pipeline gesetzt: Release-Tag als Version, Build-Infos
 ARG APP_VERSION=dev

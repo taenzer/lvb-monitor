@@ -39,7 +39,7 @@ env:
 jobs:
   version:
     name: Version prüfen
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
       version: ${{ steps.check.outputs.version }}
@@ -85,7 +85,7 @@ jobs:
   smoke-test:
     name: Smoke-Test
     needs: version
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - name: Checkout
@@ -105,7 +105,7 @@ jobs:
   image:
     name: Image bauen, prüfen und pushen
     needs: [version, smoke-test]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     concurrency:
       group: deploy-image
